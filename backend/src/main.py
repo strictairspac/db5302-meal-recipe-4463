@@ -5,6 +5,7 @@ import os
 from fastapi import FastAPI
 import uvicorn
 
+from migrations.runner import upgrade as upgrade_schema
 from scripts.seed_demo import seed
 from src.config.settings import engine
 from src.middlewares.request import limit_body, request_headers
@@ -15,6 +16,7 @@ from src.routes.workflow import router
 @asynccontextmanager
 async def lifespan(app):
     schema.create_all(engine)
+    upgrade_schema()
     if os.getenv('SEED_DEMO', 'true').lower() == 'true':
         try:
             seed()

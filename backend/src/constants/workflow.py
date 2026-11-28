@@ -10,5 +10,13 @@ class Role(StrEnum):
 class Status(StrEnum):
     QUEUED = 'queued'
     RUNNING = 'running'
+    WAITING = 'waiting'
+    COMPLETE = 'complete'
+    FAILED = 'failed'
+    CANCELLED = 'cancelled'
+
+
+class ExpansionStatus(StrEnum):
+    RUNNING = 'running'
     COMPLETE = 'complete'
     FAILED = 'failed'

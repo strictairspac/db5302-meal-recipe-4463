@@ -20,9 +20,22 @@ runs = Table('business_runs', schema,
     Column('status', String(20), nullable=False, index=True),
     Column('owner', String(40), nullable=False),
     Column('attempt_token', String(36)),
+    Column('expansion_id', ForeignKey('recipe_expansions.id'), index=True),
     Column('started_at', String(32)),
     Column('finished_at', String(32)),
     Column('created_at', String(32), nullable=False),
+    Column('error', Text))
+# One path expansion is shared by every run whose menu lines and recipe ratios
+# share the same fingerprint; stock and packaging stay per run and are never
+# part of the fingerprint.
+expansions = Table('recipe_expansions', schema,
+    Column('id', Integer, primary_key=True),
+    Column('fingerprint', String(64), nullable=False, unique=True),
+    Column('status', String(20), nullable=False, index=True),
+    Column('attempt_token', String(36)),
+    Column('started_at', String(32)),
+    Column('finished_at', String(32)),
+    Column('result', JSON),
     Column('error', Text))
 evidence = Table('business_evidence', schema,
     Column('id', Integer, primary_key=True),

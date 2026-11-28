@@ -1,4 +1,9 @@
-"""Read-only MySQL query for one menu batch."""
+"""Read-only MySQL/MariaDB query for one shared path expansion.
+
+The 20,000-row walk budget is enforced by the application after the query
+instead of a global ``LIMIT`` inside the recursive CTE: MySQL only accepts
+that clause from 8.0.31 and MariaDB does not support it at all.
+"""
 
 from sqlalchemy import text
 
@@ -38,7 +43,6 @@ EXPAND_RECIPES = text("""
         FROM walk
         JOIN edges ON edges.parent_id = walk.node_id
         WHERE walk.is_cycle = 0 AND walk.depth < :max_depth
-        LIMIT :row_limit
     ),
     classified AS (
         SELECT walk.*,

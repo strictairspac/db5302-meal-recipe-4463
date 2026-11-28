@@ -4,9 +4,11 @@ import {topic} from '../constants/project.js';
 import {date, el, esc} from '../utils/dom.js';
 import {submit} from '../hooks/submit.js';
 
+const LOOKUP_FORM = `<form id="run-lookup" class="lookup"><label>按批次（执行记录）编号查询备料单<input name="run_id" type="number" min="1" required placeholder="如 12" /></label><button type="submit" class="secondary">查询</button></form>`;
+
 export function evidencePage(state, identity) {
   const current = state.evidence.find(row=>row.id===identity) || state.evidence[0];
-  if (!current) return heading(topic.modules[3]) + '<p class="empty">执行完成后，可查看、复核和导出证据。</p>';
+  if (!current) return `${heading(topic.modules[3])}${LOOKUP_FORM}<p class="empty">执行完成后，可查看、复核和导出证据；也可直接按批次编号查询已出单的备料单。</p>`;
   const {report} = current;
   const metrics = Object.entries(report.metrics).map(([label,value])=>`<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('');
   const sections = report.sections.map(x=>panel(x.title, entries(x.rows))).join('');
@@ -15,12 +17,22 @@ export function evidencePage(state, identity) {
     : '<p class="note">待复核员签署</p>';
   const history = state.evidence.map(row=>[`<a href="#evidence/${row.id}">执行 ${row.run_id}</a>`, esc(row.report.summary), esc(row.reviewer || '待复核')]);
   return `${heading(topic.modules[3], report.summary, `<button id="download" data-id="${current.id}">导出证据</button>`)}
+    <form id="run-lookup" class="lookup"><label>按批次（执行记录）编号查询备料单<input name="run_id" type="number" min="1" required placeholder="如 12" /></label><button type="submit" class="secondary">查询</button></form>
     <div class="spread evidence-top"><dl class="metrics">${metrics}</dl><aside class="brief"><h2>复核签署</h2>${review}<details><summary>结果校验码</summary><code class="digest">${esc(current.digest)}</code></details></aside></div>
     ${sections}<details><summary>历史证据</summary>${records(['执行','结论','复核'], history)}</details>`;
 }
 
 export function bindEvidence(api, update, fail) {
   const button = document.getElementById('download');
+  const lookup = document.getElementById('run-lookup');
+  lookup?.addEventListener('submit', async event=>{
+    event.preventDefault();
+    const runId = new FormData(lookup).get('run_id');
+    try {
+      const row = await api(`/runs/${runId}/evidence`);
+      window.location.hash = `evidence/${row.id}`;
+    } catch (error) { fail(error); }
+  });
   if (!button) return;
   const identity = button.dataset.id;
   button.addEventListener('click', async()=>{

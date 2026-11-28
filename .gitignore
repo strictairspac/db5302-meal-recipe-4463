@@ -31,3 +31,7 @@ target/
 *.o
 *.obj
 .DS_Store
+
+# 本地复现环境与 Redis 持久化快照
+.local/
+dump.rdb

@@ -1,9 +1,21 @@
-"""Expand menu recipes and produce a purchase proposal with path evidence."""
+"""Expand menu recipes and produce a purchase proposal with path evidence.
 
+The work is split in two stages so that concurrent batches carrying the same
+menu and recipe ratios share a single path expansion:
+
+* :func:`expand_recipe_paths` runs the recursive walk once and returns a
+  code-based, JSON-safe expansion result keyed by :func:`expansion_fingerprint`.
+* :func:`assemble_report` turns a shared expansion into the batch's own
+  备料单 using that batch's ingredient stock and packaging.
+"""
+
+import hashlib
 import json
 import re
 from collections import Counter
 from decimal import Decimal, InvalidOperation, localcontext
+
+from src.utils.encoding import canonical
 
 from .recipe_sql import EXPAND_RECIPES
 
@@ -175,7 +187,8 @@ def _prepare(payload):
         servings = row.get("servings")
         if type(servings) is not int or not 1 <= servings <= 100_000:
             raise ValueError(f"菜单行 {line} 的计划份数须为 1 至 100000 的整数。")
-        menu_input.append({"line": line, "recipe_id": nodes[recipe]["id"], "servings": servings})
+        menu_input.append({"line": line, "recipe": recipe,
+                           "recipe_id": nodes[recipe]["id"], "servings": servings})
 
     edges = []
     pairs = set()
@@ -190,9 +203,12 @@ def _prepare(payload):
             raise ValueError(f"配方 {parent} 内的用料 {child} 重复，请合并耗用量。")
         pairs.add((parent, child))
         ratio = _decimal(row.get("qty"), f"{parent} → {child} 耗用量", 100)
-        edges.append({"parent_id": nodes[parent]["id"], "child_id": nodes[child]["id"], "ratio": _quantity(ratio)})
+        edges.append({"parent": parent, "component": child,
+                      "parent_id": nodes[parent]["id"], "child_id": nodes[child]["id"],
+                      "ratio": _quantity(ratio)})
 
-    return batch, menu_input, nodes, edges, len(recipes)
+    return {"batch": batch, "menu": menu_input, "nodes": nodes,
+            "edges": edges, "recipe_count": len(recipes)}
 
 
 def validate(payload):
@@ -204,12 +220,112 @@ def _quantity(number):
     return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
 
 
+def expansion_fingerprint(prepared):
+    """Hash the shareable part: menu lines, recipe codes and投料比例.
+
+    Names, units, batch names, ingredient stock and packaging are excluded:
+    batches with different stock or packaging must still share one walk.
+    Ratios changed after a trial copy produce a different fingerprint and
+    therefore a separate expansion.
+    """
+    key = {
+        "menu": sorted(
+            ({"line": item["line"], "recipe": item["recipe"], "servings": item["servings"]}
+             for item in prepared["menu"]),
+            key=lambda item: item["line"],
+        ),
+        "edges": sorted(
+            ({"parent": edge["parent"], "component": edge["component"], "qty": edge["ratio"]}
+             for edge in prepared["edges"]),
+            key=lambda edge: (edge["parent"], edge["component"]),
+        ),
+    }
+    return hashlib.sha256(canonical(key)).hexdigest()
+
+
+def expand_recipe_paths(prepared, engine):
+    """Run the shared recursive walk and return a code-based, JSON-safe result."""
+    menu = prepared["menu"]
+    nodes = prepared["nodes"]
+    edges = prepared["edges"]
+    by_id = {node["id"]: node for node in nodes.values()}
+    ratios = {(edge["parent_id"], edge["child_id"]): edge["ratio"] for edge in edges}
+    with engine.begin() as conn:
+        rows = conn.execute(EXPAND_RECIPES, {
+            "menu": json.dumps([{"line_id": index, "recipe_id": item["recipe_id"],
+                                 "servings": item["servings"]}
+                                for index, item in enumerate(menu, start=1)]),
+            "edges": json.dumps([{"parent_id": edge["parent_id"],
+                                  "child_id": edge["child_id"], "ratio": edge["ratio"]}
+                                 for edge in edges]),
+            "recipe_count": prepared["recipe_count"],
+            "max_depth": MAX_DEPTH,
+        }).mappings().all()
+
+    walk_rows = next(row["path_count"] for row in rows if row["kind"] == "budget")
+    if walk_rows > MAX_WALK_ROWS:
+        raise ValueError(f"配方展开超过 {MAX_WALK_ROWS} 条记录，无法核准采购量。请检查配方并缩小核算批次。")
+
+    blocked = Counter(row["line_id"] for row in rows if row["kind"] in ISSUES)
+    materials, totals, issues = [], [], []
+    for row in rows:
+        kind = row["kind"]
+        if kind == "budget":
+            continue
+        if kind == "total":
+            totals.append({
+                "ingredient": by_id[row["node_id"]]["code"],
+                "quantity": _quantity(row["quantity"]),
+                "path_count": row["path_count"],
+                "menu_count": row["menu_count"],
+            })
+            continue
+        path_ids = [int(value) for value in row["path_ids"].split(",")]
+        path_codes = [by_id[node_id]["code"] for node_id in path_ids]
+        item = menu[row["line_id"] - 1]
+        if kind == "material":
+            factors = [str(item["servings"])]
+            factors.extend(ratios[edge] for edge in zip(path_ids, path_ids[1:]))
+            materials.append({
+                "line": item["line"],
+                "ingredient": by_id[row["node_id"]]["code"],
+                "quantity": _quantity(row["quantity"]),
+                "path_codes": path_codes,
+                "factors": factors,
+                "blocked": row["line_id"] in blocked,
+            })
+        else:
+            if kind == "cycle":
+                loop_start = path_codes.index(path_codes[-1])
+                loop_codes = path_codes[loop_start:]
+            else:
+                loop_codes = []
+            issues.append({
+                "line": item["line"], "kind": kind,
+                "path_codes": path_codes, "loop_codes": loop_codes,
+            })
+
+    return {
+        "fingerprint": expansion_fingerprint(prepared),
+        "walk_rows": walk_rows,
+        "menu": [
+            {"line": item["line"], "recipe": item["recipe"], "servings": item["servings"],
+             "status": "冻结" if line_id in blocked else "通过",
+             "异常路径数": blocked[line_id]}
+            for line_id, item in enumerate(menu, start=1)
+        ],
+        "materials": materials,
+        "totals": totals,
+        "issues": issues,
+    }
+
+
 def _label(node):
     return f"{node['name']}（{node['code']}）"
 
 
 def _purchase_row(node, row):
-    gross = row["quantity"]
+    gross = Decimal(row["quantity"])
     stock, pack = node["stock"], node["pack"]
     with localcontext() as context:
         context.prec = 60
@@ -226,80 +342,81 @@ def _purchase_row(node, row):
     }
 
 
-def solve(payload, engine):
-    batch, menu, nodes, edges, recipe_count = _prepare(payload)
-    with engine.begin() as conn:
-        rows = conn.execute(EXPAND_RECIPES, {
-            "menu": json.dumps(menu),
-            "edges": json.dumps(edges),
-            "recipe_count": recipe_count,
-            "max_depth": MAX_DEPTH,
-            "row_limit": MAX_WALK_ROWS + 1,
-        }).mappings().all()
+def assemble_report(payload, expansion):
+    """Build this batch's own 备料单 on top of a shared path expansion."""
+    prepared = _prepare(payload)
+    batch = prepared["batch"]
+    menu = prepared["menu"]
+    nodes = prepared["nodes"]
+    if expansion_fingerprint(prepared) != expansion["fingerprint"]:
+        raise ValueError("展算结果与当前菜单配方不一致，需要重新展算。")
 
-    budget = next(row for row in rows if row["kind"] == "budget")
-    if budget["path_count"] > MAX_WALK_ROWS:
-        raise ValueError(f"配方展开超过 {MAX_WALK_ROWS} 条记录，无法核准采购量。请检查配方并缩小核算批次。")
-
-    by_id = {node["id"]: node for node in nodes.values()}
-    ratios = {(edge["parent_id"], edge["child_id"]): edge["ratio"] for edge in edges}
-    blocked = Counter(row["line_id"] for row in rows if row["kind"] in ISSUES)
+    by_code = nodes
     menu_rows = [
         {
-            "菜单行": item["line"], "菜品": _label(by_id[item["recipe_id"]]),
-            "计划份数": item["servings"], "异常路径数": blocked[line_id],
-            "核算状态": "冻结" if line_id in blocked else "通过",
+            "菜单行": item["line"],
+            "菜品": _label(by_code[item["recipe"]]),
+            "计划份数": item["servings"],
+            "异常路径数": state["异常路径数"],
+            "核算状态": state["status"],
         }
-        for line_id, item in enumerate(menu, start=1)
+        for item, state in zip(menu, expansion["menu"])
     ]
-    purchase, evidence, issues = [], [], []
-    for row in rows:
-        kind = row["kind"]
-        if kind == "budget":
-            continue
-        node = by_id[row["node_id"]]
-        if kind == "total":
-            purchase.append(_purchase_row(node, row))
-            continue
-        path_ids = [int(value) for value in row["path_ids"].split(",")]
-        path = [_label(by_id[node_id]) for node_id in path_ids]
-        item = menu[row["line_id"] - 1]
-        if kind == "material":
-            factors = [str(item["servings"])]
-            factors.extend(ratios[edge] for edge in zip(path_ids, path_ids[1:]))
-            evidence.append({
-                "菜单行": item["line"], "原料编号": node["code"], "单位": node["unit"],
-                "配方路径": " → ".join(path), "路径算式": " × ".join(factors),
-                "路径用量": _quantity(row["quantity"]),
-                "采购口径": "冻结，未计入" if row["line_id"] in blocked else "已计入",
-            })
-        else:
-            issue, action = ISSUES[kind]
-            issues.append({
-                "菜单行": item["line"], "异常": issue, "配方路径": " → ".join(path),
-                "闭环": " → ".join(path[path_ids.index(path_ids[-1]):]) if kind == "cycle" else "",
-                "处理动作": action,
-            })
 
+    purchase = [
+        _purchase_row(by_code[row["ingredient"]], row) for row in expansion["totals"]
+    ]
     purchase.sort(key=lambda item: item["原料编号"])
-    approved = len(menu) - len(blocked)
+
+    evidence = [
+        {
+            "菜单行": row["line"], "原料编号": row["ingredient"],
+            "单位": by_code[row["ingredient"]]["unit"],
+            "配方路径": " → ".join(_label(by_code[code]) for code in row["path_codes"]),
+            "路径算式": " × ".join(row["factors"]),
+            "路径用量": row["quantity"],
+            "采购口径": "冻结，未计入" if row["blocked"] else "已计入",
+        }
+        for row in expansion["materials"]
+    ]
+
+    issue_rows = []
+    for row in expansion["issues"]:
+        issue, action = ISSUES[row["kind"]]
+        path = [_label(by_code[code]) for code in row["path_codes"]]
+        issue_rows.append({
+            "菜单行": row["line"], "异常": issue,
+            "配方路径": " → ".join(path),
+            "闭环": " → ".join(_label(by_code[code]) for code in row["loop_codes"]),
+            "处理动作": action,
+        })
+
+    blocked_count = sum(row["status"] == "冻结" for row in expansion["menu"])
+    approved = len(menu) - blocked_count
     to_order = sum(row["采购判定"] == "按包补货" for row in purchase)
     purchase_summary = (
         f"已核菜品有 {to_order} 种原料需要补货。" if approved else "请修正配方后重算采购量。"
     )
     return {
-        "summary": f"{batch}共 {len(menu)} 条菜单行，核准 {approved} 条，冻结 {len(blocked)} 条。"
+        "summary": f"{batch}共 {len(menu)} 条菜单行，核准 {approved} 条，冻结 {blocked_count} 条。"
                    f"{purchase_summary}",
         "metrics": {
             "已核菜单行": approved,
-            "冻结菜单行": len(blocked),
+            "冻结菜单行": blocked_count,
             "共用原料": sum(row["来源菜单行数"] > 1 for row in purchase),
             "需采购原料": to_order,
         },
         "sections": [
             {"title": "采购备料单（已核菜单行）", "rows": purchase},
             {"title": "菜单行核算状态", "rows": menu_rows},
-            {"title": "待修配方", "rows": issues},
+            {"title": "待修配方", "rows": issue_rows},
             {"title": "原料用量路径", "rows": evidence},
         ],
     }
+
+
+def solve(payload, engine):
+    """One-shot expansion + assembly, kept for scripts and local checks."""
+    prepared = _prepare(payload)
+    expansion = expand_recipe_paths(prepared, engine)
+    return assemble_report(payload, expansion)

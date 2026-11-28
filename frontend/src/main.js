@@ -5,7 +5,7 @@ import {topic} from './constants/project.js';
 import {loginPage} from './pages/login.js';
 import {casesPage} from './pages/cases.js';
 import {bindEditor, editorPage} from './pages/editor.js';
-import {runsPage} from './pages/runs.js';
+import {bindRuns, runsPage} from './pages/runs.js';
 import {bindEvidence, evidencePage} from './pages/evidence.js';
 import {go, route} from './router/hash.js';
 import {submit} from './hooks/submit.js';
@@ -21,8 +21,7 @@ function fail(error) {
   if (message) { message.textContent=error.message; message.className='error'; }
 }
 const api = (path, options={})=>request(path, {...options, token:state.session?.token});
-const pages = {cases:casesPage, editor:editorPage, runs:runsPage, evidence:evidencePage};
-async function refresh() {
+const pages = {cases:casesPage, editor:editorPage, runs:runsPage, evidence:evidencePage};async function refresh() {
   clearTimeout(timer);
   const key = ++revision;
   if (!state.session) {
@@ -55,8 +54,8 @@ async function refresh() {
   if (page==='editor') bindEditor(state, api, fail);
   if (page==='evidence') bindEvidence(api, refresh, fail);
   if (page==='runs') {
-    document.getElementById('refresh').addEventListener('click', refresh);
-    if (state.runs.some(row=>['queued','running'].includes(row.status))) timer=setTimeout(refresh,1000);
+    bindRuns(api, refresh, fail);
+    if (state.runs.some(row=>['queued','running','waiting'].includes(row.status))) timer=setTimeout(refresh,1000);
   }
 }
 window.addEventListener('hashchange', refresh);

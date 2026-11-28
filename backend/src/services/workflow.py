@@ -2,7 +2,7 @@ import hashlib
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import case, select
 
 from src.config.settings import cache, engine
 from src.constants.workflow import Status
@@ -63,11 +63,20 @@ def enqueue(case_id, actor):
 
 
 def claim():
-    ready = or_(runs.c.status == Status.QUEUED,
-                and_(runs.c.status == Status.RUNNING, runs.c.started_at < utc_time(-600)))
+    """Claim the next run.
+
+    QUEUED runs and interrupted RUNNING rows (older than ten minutes) are
+    served first; WAITING runs parked on an in-progress shared expansion are
+    only picked when nothing else is queued, so they never cut ahead of newly
+    submitted batches or spin while waiting for a shared walk.
+    """
+    ready = ((runs.c.status == Status.QUEUED)
+             | (runs.c.status == Status.WAITING)
+             | ((runs.c.status == Status.RUNNING) & (runs.c.started_at < utc_time(-600))))
+    waiting_last = case((runs.c.status == Status.WAITING, 1), else_=0)
     with engine.begin() as conn:
-        run = conn.execute(select(runs.c.id, runs.c.case_id).where(ready).order_by(runs.c.id)
-                           .limit(1).with_for_update(skip_locked=True)).first()
+        run = conn.execute(select(runs).where(ready).order_by(waiting_last, runs.c.id)
+                           .limit(1).with_for_update(skip_locked=True)).mappings().first()
         if not run:
             return None
         token = str(uuid.uuid4())
@@ -77,6 +86,9 @@ def claim():
 
 
 def finish(run_id, token, result=None, error=None):
+    """Persist a run outcome. The attempt token fences off late results: a
+    withdrawn run or a retried run keeps its old token invalidated, so a
+    delayed worker answer neither writes evidence nor flips the status."""
     digest = hashlib.sha256(canonical(result)).hexdigest() if result is not None else None
     status = Status.FAILED if error else Status.COMPLETE
     with engine.begin() as conn:
@@ -84,10 +96,11 @@ def finish(run_id, token, result=None, error=None):
                         runs.c.attempt_token == token, runs.c.status == Status.RUNNING)
                         .values(status=status, finished_at=utc_time(), error=error)).rowcount
         if not count:
-            return
+            return False
         if result is not None:
             conn.execute(evidence.insert().values(run_id=run_id, report=result, digest=digest))
         log(conn, 'worker', status.value, run_id)
+    return True
 
 
 def review(identity, note, actor):
@@ -102,3 +115,13 @@ def review(identity, note, actor):
             raise HTTPException(409, '该证据已经复核')
         log(conn, actor, 'review', identity)
         return found(conn, evidence, identity)
+
+
+def evidence_for_run(run_id):
+    """备料单仍按批次（执行记录）查询。"""
+    with engine.connect() as conn:
+        found(conn, runs, run_id)
+        row = conn.execute(select(evidence).where(evidence.c.run_id == run_id)).mappings().first()
+        if row is None:
+            raise HTTPException(404, '该批次没有可查的备料单：可能仍在排队、已撤回或执行失败。')
+        return dict(row)

@@ -6,6 +6,7 @@ from src.controllers.workflow import download
 from src.models.tables import audit, cases, evidence, runs
 from src.schemas.workflow import CaseForm, LoginForm, ReviewForm
 from src.services import domain, workflow
+from src.services import expansions as expansion_service
 from src.services.security import current_user, login, operator, reviewer
 
 router = APIRouter()
@@ -47,6 +48,16 @@ def list_runs(_=Depends(current_user)):
 @router.post('/cases/{case_id}/runs', status_code=202)
 def start_run(case_id: int, actor=Depends(operator)):
     return workflow.enqueue(case_id, actor)
+
+
+@router.post('/runs/{run_id}/cancel', status_code=200)
+def cancel_run(run_id: int, actor=Depends(operator)):
+    return expansion_service.cancel_run(run_id, actor)
+
+
+@router.get('/runs/{run_id}/evidence')
+def run_evidence(run_id: int, _=Depends(current_user)):
+    return workflow.evidence_for_run(run_id)
 
 
 @router.get('/evidence')
